@@ -204,14 +204,14 @@ test server sends.
    job in step 4 reads it.
 2. Wait for CI on that commit to pass; it includes a build of the image for
    linux/amd64. Then tag the commit and push the tag to Forgejo (`origin`):
-   `git tag v0.0.2 && git push origin v0.0.2`. Instead of pushing from a
+   `git tag v0.0.3 && git push origin v0.0.3`. Instead of pushing from a
    clone, you can create the tag on Forgejo under **Releases**, with target
    `main`. Tag each version once; it has no image until its tag is pushed.
    Wait for the *Publish image* run to turn green before announcing the
    version.
 3. The *Publish image* workflow runs the unit tests and pushes the image to
    `<HARBOR_REGISTRY>/<HARBOR_PROJECT>/eso-vaultwarden-provider`, tagged
-   `v0.0.2` and with the commit's sha, for linux/amd64 only.
+   `v0.0.3` and with the commit's sha, for linux/amd64 only.
    Then it copies the image by digest to
    `ghcr.io/kevinklaes/eso-vaultwarden-provider` with the same tags. Every
    push to `main` also gets a `:<commit sha>` image. The run's summary
@@ -226,7 +226,7 @@ test server sends.
    section in `CHANGELOG.md`, or an empty one, fails this job after the image
    is pushed. The job reads `CHANGELOG.md` at the tag, so the fix is a new
    patch version with its section. `make release-scripts` tests the job's
-   scripts locally, and `sh hack/changelog-section.sh v0.0.2` prints what the
+   scripts locally, and `sh hack/changelog-section.sh v0.0.3` prints what the
    body starts with.
 5. After *release*, the *github-release* job of the same run creates the
    release for the tag on the GitHub copy
@@ -237,14 +237,13 @@ test server sends.
    GitHub repository is public); while the secret is unset the job is skipped
    with a notice. The tag's commit must already be on GitHub through the
    Forgejo push mirror: if GitHub answers 422, wait for the mirror and re-run
-   the job. To mirror a tag released before this job existed (v0.0.2), run
+   the job. To mirror a tag released while the secret was unset, run
    *Publish image* from `main` with the input `tag` set to that tag. It builds
    nothing: publish and release are skipped, the notes come from
    `CHANGELOG.md` at the tag, and the digest from the tag's Forgejo release.
    `make release-scripts` covers `hack/github-release.sh` and
    `hack/forgejo-release-digest.sh` too.
-6. For a release published before the GHCR copy existed (v0.0.1) or while
-   `GHCR_TOKEN` was unset, run the *Mirror release to GHCR* workflow from
+6. For a release published while `GHCR_TOKEN` was unset, run the *Mirror release to GHCR* workflow from
    `main` with the `tag` and the Harbor `digest` from the release run's
    summary. It copies the Harbor image by digest, without rebuilding. A new
    GHCR package may start private: make it public once in the package

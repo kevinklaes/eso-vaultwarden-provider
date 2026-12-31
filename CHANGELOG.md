@@ -6,8 +6,14 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-30
+
+The first release in the public repository. 0.0.1 and 0.0.2 came out before
+it, so they have no tag or release here.
+
 ### Added
 
+- Tested against External Secrets Operator 3.0, beside 2.15.
 - The release on the GitHub copy is created or updated by CI for every `v*`
   tag, with the same notes and the GHCR image; *Publish image* has a `tag`
   input to mirror an existing release.
@@ -104,5 +110,4 @@ First version.
 - Tested against Vaultwarden 1.34.3, 1.35.8, 1.36.0 and 1.37.5 and against
   External Secrets Operator 2.15.
 
-[0.0.2]: https://github.com/kevinklaes/eso-vaultwarden-provider/releases/tag/v0.0.2
-[0.0.1]: https://github.com/kevinklaes/eso-vaultwarden-provider/releases/tag/v0.0.1
+[0.0.3]: https://github.com/kevinklaes/eso-vaultwarden-provider/releases/tag/v0.0.3

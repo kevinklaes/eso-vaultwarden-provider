@@ -9,4 +9,4 @@ spec:
   interval: 1h
   url: https://github.com/kevinklaes/eso-vaultwarden-provider
   ref:
-    tag: v0.0.2
+    tag: v0.0.3
