@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: eso-vaultwarden-provider
+spec:
+  ports:
+    - name: api
+      port: 8080
+      targetPort: api
+    - name: ops
+      port: 8081
+      targetPort: ops

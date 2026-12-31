@@ -1,0 +1,401 @@
+name: Publish image
+
+# Builds the eso-vaultwarden-provider image for linux/amd64 only (the cluster
+# is amd64) and pushes it to the local Harbor:
+# <HARBOR_REGISTRY>/<HARBOR_PROJECT>/eso-vaultwarden-provider.
+# It then copies the pushed manifest by digest to the public GHCR image
+# ghcr.io/kevinklaes/eso-vaultwarden-provider with the same tags, and checks
+# that the GHCR digest equals the Harbor digest. A release pushed before the
+# GHCR copy existed is copied with mirror-ghcr.yml.
+#
+# Gate: the unit tests (go test) run first; if they fail nothing is pushed.
+# This workflow does not wait for ci.yml: on main it runs in parallel with CI,
+# so its own go test is the only check before a push (as the old release
+# workflow did).
+#
+# Tags: always :<sha>, the 40-hex commit sha; on a v* tag also :<tag> (for
+# example :v0.1.0). No mutable tag (no latest, no vX.Y) is ever pushed; the
+# maintainer's cluster pins the sha or release tag and the digest recorded
+# below.
+#
+# Triggers: every push to main, every v* tag, and workflow_dispatch. A manual
+# run from any other branch is skipped by the job guard. A manual run with the
+# input tag set builds nothing: it only mirrors that tag to GitHub (below).
+#
+# Release: on a v* tag, after publish succeeded, the release job creates the
+# Forgejo release for the tag, or updates it on a re-run, so a tag has exactly
+# one. Its body is the tag's CHANGELOG.md section (hack/changelog-section.sh)
+# followed by the Harbor and GHCR refs with the digest publish pushed
+# (hack/forgejo-release.sh). A tag whose version has no section in
+# CHANGELOG.md fails this job after the image is pushed. It is the only job
+# with contents: write, and it uses the job's automatic token.
+#
+# GitHub release: on a v* tag, after release succeeded, the github-release
+# job creates the release for the tag on the GitHub copy
+# kevinklaes/eso-vaultwarden-provider, or updates it on a re-run
+# (hack/github-release.sh). It has the same notes and the GHCR refs; the
+# Harbor refs are left out because the Harbor host is internal. It targets
+# the tag's commit, which the Forgejo -> GitHub push mirror must already have
+# carried, and is marked latest only for the highest stable tag. To mirror a
+# tag released before this job existed, run this workflow from main with the
+# input tag set (for example v0.0.2): publish and release are skipped, the
+# notes come from CHANGELOG.md at the tag, and the digest from the tag's
+# Forgejo release (hack/forgejo-release-digest.sh).
+#
+# Forgejo only: the forge guard keeps the read-only GitHub copy from ever
+# running it, and the jobs are skipped until a Docker runner is configured.
+#
+# Set by the maintainer (names only):
+#   HARBOR_USERNAME / HARBOR_PASSWORD  secrets: Harbor robot account that can
+#                                      push to HARBOR_PROJECT
+#   HARBOR_REGISTRY                    variable: the Harbor host name; while
+#                                      it is unset the job does not run.
+#   HARBOR_PROJECT                     variable: the Harbor project; while it
+#                                      is unset the job does not run.
+#   CI_RUNS_ON_DOCKER                  variable: runner labels as JSON, a
+#                                      runner with a Docker daemon. While it
+#                                      is unset the job does not run.
+#   GHCR_TOKEN                         secret: classic PAT of kevinklaes with
+#                                      write:packages, and repo (public_repo
+#                                      once the GitHub repository is public)
+#                                      for the GitHub release; while it is
+#                                      unset the GHCR copy and the GitHub
+#                                      release are skipped with a notice.
+#   The release job needs nothing new: it uses the automatic token.
+#
+# After editing any workflow, run `gh actions-lock` and commit actions.lock
+# with it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing v* tag to mirror to GitHub only (no build); empty = normal run"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ${{ vars.HARBOR_REGISTRY }}
+  PROJECT: ${{ vars.HARBOR_PROJECT }}
+  IMAGE: eso-vaultwarden-provider
+  GHCR_IMAGE: ghcr.io/kevinklaes/eso-vaultwarden-provider
+  CRANE_VERSION: v0.22.1
+
+jobs:
+  publish:
+    name: publish
+    if: ${{ github.server_url != 'https://github.com' && vars.CI_RUNS_ON_DOCKER != '' && vars.HARBOR_REGISTRY != '' && vars.HARBOR_PROJECT != '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && (github.event_name != 'workflow_dispatch' || inputs.tag == '') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_DOCKER || '["docker"]') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      ghcr: ${{ steps.ghcr.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # The docker runner's nonroot job image has a read-only HOME
+      # (/home/runner), so per-user dirs go under the job's temp dir.
+      - name: Writable per-user dirs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/go-build" "$RUNNER_TEMP/go-mod" "$RUNNER_TEMP/go" "$RUNNER_TEMP/docker"
+          {
+            echo "GOCACHE=$RUNNER_TEMP/go-build"
+            echo "GOMODCACHE=$RUNNER_TEMP/go-mod"
+            echo "GOPATH=$RUNNER_TEMP/go"
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"
+          } >> "$GITHUB_ENV"
+
+      # No module cache: nothing restored from a cache shared with pull
+      # requests may feed a release build.
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Unit tests
+        env:
+          GOFLAGS: -p=2
+        run: go test -count=1 ./...
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      # :<sha> always; :<tag> on a v* tag. The version baked into the binary
+      # is the tag on a release, the commit sha otherwise.
+      - name: Image tags
+        id: tags
+        env:
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ref="$REGISTRY/$PROJECT/$IMAGE"
+          version="$SHA"
+          {
+            echo "tags<<EOF"
+            echo "$ref:$SHA"
+            case "$REF" in
+              refs/tags/v*)
+                echo "$ref:$REF_NAME"
+                version="$REF_NAME"
+                ;;
+            esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v7.4.0
+        id: build
+        name: Build and push
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: VERSION=${{ steps.tags.outputs.version }}
+          tags: ${{ steps.tags.outputs.tags }}
+
+      # The digest is the receipt: a run that shows one here pushed the image.
+      - name: Record pushed digest
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DIGEST" ]; then
+            echo "::error::build-push-action reported no digest"
+            exit 1
+          fi
+          ref="$REGISTRY/$PROJECT/$IMAGE"
+          printf '%s\n\n' "**Harbor**" >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "$tag"
+            printf '%s\n\n' "\`$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done <<<"$TAGS"
+          echo "$ref@$DIGEST"
+          printf '%s\n' "\`$ref@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # GHCR copy. Skipped, with the job still green, while GHCR_TOKEN is
+      # unset. The token is only tested for being non-empty, never printed.
+      - name: GHCR token
+        id: ghcr
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$GHCR_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::GHCR_TOKEN not set, skipping ghcr.io"
+            printf '\n%s\n' "GHCR skipped: secret GHCR_TOKEN not set" >> "$GITHUB_STEP_SUMMARY"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/login-action@v4.8.0
+        if: steps.ghcr.outputs.enabled == 'true'
+        with:
+          registry: ghcr.io
+          username: kevinklaes
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      # go install checks the module against sum.golang.org. crane reads the
+      # logins from $DOCKER_CONFIG/config.json, written by login-action.
+      - name: Install crane
+        if: steps.ghcr.outputs.enabled == 'true'
+        run: go install "github.com/google/go-containerregistry/cmd/crane@$CRANE_VERSION"
+
+      # crane copy keeps the manifest bytes, so GHCR gets the Harbor digest.
+      # Copy from @digest, not from a tag, and check the result.
+      - name: Copy to GHCR
+        if: steps.ghcr.outputs.enabled == 'true'
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          crane="$GOPATH/bin/crane"
+          src="$REGISTRY/$PROJECT/$IMAGE@$DIGEST"
+          printf '\n%s\n\n' "**GHCR**" >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            name="${tag##*:}"
+            dst="$GHCR_IMAGE:$name"
+            "$crane" copy "$src" "$dst"
+            got="$("$crane" digest "$dst")"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "::error::$dst has digest $got, Harbor has $DIGEST"
+              exit 1
+            fi
+            echo "$dst"
+            printf '%s\n\n' "\`$dst\`" >> "$GITHUB_STEP_SUMMARY"
+          done <<<"$TAGS"
+          echo "$GHCR_IMAGE@$DIGEST"
+          printf '%s\n' "\`$GHCR_IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # The Forgejo release for a v* tag; see the header.
+  release:
+    name: release
+    needs: publish
+    if: ${{ success() && github.server_url != 'https://github.com' && startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || inputs.tag == '') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh hack/changelog-section.sh "$TAG" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+
+      - name: Create or update the Forgejo release
+        env:
+          TAG: ${{ github.ref_name }}
+          NOTES: ${{ runner.temp }}/notes.md
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          GHCR_COPIED: ${{ needs.publish.outputs.ghcr }}
+          FORGEJO_TOKEN: ${{ github.token }}
+        run: sh hack/forgejo-release.sh
+
+  # The GitHub release for a v* tag, or for the input tag of a manual run;
+  # see the header.
+  github-release:
+    name: github-release
+    needs: [publish, release]
+    if: >-
+      ${{ !cancelled() && github.server_url != 'https://github.com' && (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+          && needs.publish.result == 'success' && needs.release.result == 'success')
+        || (github.event_name == 'workflow_dispatch' && inputs.tag != ''
+          && needs.publish.result == 'skipped' && needs.release.result == 'skipped')) }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # A manual run must start from main and name a release tag; the input
+      # reaches the shell only through env.
+      - name: Check the run
+        id: run
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            if [ "$REF" != refs/heads/main ]; then
+              echo "::error::run this workflow from main, not $REF"
+              exit 1
+            fi
+            if ! [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::input tag '$INPUT_TAG' is not a release tag like v0.0.2"
+              exit 1
+            fi
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Without the token nothing below runs, so no API is called. The token
+      # is only tested for being non-empty, never printed.
+      - name: GHCR token
+        id: token
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$GHCR_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::GHCR_TOKEN not set, skipping the GitHub release"
+            printf '\n%s\n' "GHCR_TOKEN not set, skipping the GitHub release" >> "$GITHUB_STEP_SUMMARY"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # fetch-depth 0 fetches every tag; fetch-tags is left out because it
+      # can fail with "would clobber existing tag" on a tag checkout.
+      - uses: actions/checkout@v7.0.1
+        if: steps.token.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve the tag
+        id: tag
+        if: steps.token.outputs.enabled == 'true'
+        env:
+          TAG: ${{ steps.run.outputs.tag }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || true)"
+          if [ -z "$commit" ]; then
+            echo "::error::tag $TAG not found in the repository"
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            git tag -l 'v*'
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # CHANGELOG.md at the tag, also on a manual run, which checks out main.
+      - name: Release notes from CHANGELOG.md
+        if: steps.token.outputs.enabled == 'true'
+        env:
+          TAG: ${{ steps.run.outputs.tag }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git show "$COMMIT:CHANGELOG.md" > "$RUNNER_TEMP/CHANGELOG.md"
+          sh hack/changelog-section.sh "$TAG" "$RUNNER_TEMP/CHANGELOG.md" > "$RUNNER_TEMP/notes.md"
+
+      # A manual run built nothing: the digest comes from the Forgejo release.
+      - name: Digest from the Forgejo release
+        id: forgejo
+        if: steps.token.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ steps.run.outputs.tag }}
+          FORGEJO_TOKEN: ${{ github.token }}
+        run: sh hack/forgejo-release-digest.sh >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the GitHub release
+        if: steps.token.outputs.enabled == 'true'
+        env:
+          TAG: ${{ steps.run.outputs.tag }}
+          NOTES: ${{ runner.temp }}/notes.md
+          DIGEST: ${{ needs.publish.outputs.digest || steps.forgejo.outputs.digest }}
+          GHCR_COPIED: ${{ needs.publish.outputs.ghcr || steps.forgejo.outputs.ghcr }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+          RELEASE_TAGS: ${{ steps.tag.outputs.tags }}
+          GITHUB_REPO: kevinklaes/eso-vaultwarden-provider
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: sh hack/github-release.sh

@@ -1,0 +1,29 @@
+# Which store may read what. Everything not granted here is denied.
+# Reference: docs/configuration.md#policy-file
+stores:
+  # One team's SecretStore: a single collection of one organization.
+  - name: payments
+    # Output of: eso-vaultwarden-provider hash-token < token-file
+    # (or: printf %s "$TOKEN" | sha256sum). Safe to keep in Git.
+    tokenHash: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    grants:
+      - organizations:
+          - id: "00000000-0000-0000-0000-000000000000"   # organization id
+            collections:
+              - "00000000-0000-0000-0000-000000000000"   # collection id
+
+  # A ClusterSecretStore shared by several namespaces. What a request may
+  # read depends on the namespace of the ExternalSecret that caused it.
+  - name: cluster
+    tokenHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    grants:
+      - namespaces: ["platform", "platform-*"]
+        personal: true                                   # the service account's own vault
+        organizations:
+          - id: "00000000-0000-0000-0000-000000000000"
+            collections: ["*"]                           # every collection it can see
+      - namespaces: ["payments"]
+        organizations:
+          - id: "00000000-0000-0000-0000-000000000000"
+            collections:
+              - "00000000-0000-0000-0000-000000000000"

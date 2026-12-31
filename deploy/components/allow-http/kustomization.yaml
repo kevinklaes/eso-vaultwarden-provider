@@ -1,0 +1,15 @@
+# Allow a Vaultwarden URL that starts with http://.
+#
+# Without TLS, anything on the network path between the provider and
+# Vaultwarden can read the API key and the encrypted vault. Use this only when
+# that path is trusted, for example a Service in the same cluster.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Deployment
+      name: eso-vaultwarden-provider
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --allow-http

@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eso-vaultwarden-provider
+spec:
+  replicas: 1
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: provider
+    spec:
+      serviceAccountName: eso-vaultwarden-provider
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: provider
+          image: eso-vaultwarden-provider
+          imagePullPolicy: IfNotPresent
+          args:
+            - --credentials-dir=/etc/eso-vaultwarden-provider/credentials
+            - --policy-file=/etc/eso-vaultwarden-provider/policy/policy.yaml
+            - --listen-address=:8080
+            - --ops-listen-address=:8081
+          envFrom:
+            - configMapRef:
+                name: eso-vaultwarden-provider-config
+          ports:
+            - name: api
+              containerPort: 8080
+            - name: ops
+              containerPort: 8081
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: ops
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ops
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ops
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              # Sized for the two limits the provider enforces on what
+              # Vaultwarden sends: --max-kdf-memory (256 MiB, the account's
+              # Argon2id memory, used while unlocking) and
+              # --max-response-size (64 MiB, one vault download). A typical
+              # account (Argon2id at 64 MiB, a few hundred items) uses well
+              # under 150 MiB. Raise this limit together with either flag.
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: credentials
+              mountPath: /etc/eso-vaultwarden-provider/credentials
+              readOnly: true
+            - name: policy
+              mountPath: /etc/eso-vaultwarden-provider/policy
+              readOnly: true
+      volumes:
+        - name: credentials
+          secret:
+            secretName: eso-vaultwarden-provider-credentials
+            defaultMode: 0440
+        - name: policy
+          configMap:
+            name: eso-vaultwarden-provider-policy

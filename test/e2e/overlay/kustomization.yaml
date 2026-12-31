@@ -1,0 +1,20 @@
+# The provider as the end-to-end test deploys it: the base manifests, the
+# locally built image and the in-cluster Vaultwarden over plain http.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: eso-vaultwarden-provider
+resources:
+  - ../../../deploy/base
+components:
+  - ../../../deploy/components/allow-http
+images:
+  - name: ghcr.io/kevinklaes/eso-vaultwarden-provider
+    newName: eso-vaultwarden-provider
+    newTag: e2e
+configMapGenerator:
+  - name: eso-vaultwarden-provider-config
+    literals:
+      - VAULTWARDEN_URL=http://vaultwarden.vaultwarden.svc
+      - LOG_LEVEL=debug
+generatorOptions:
+  disableNameSuffixHash: true

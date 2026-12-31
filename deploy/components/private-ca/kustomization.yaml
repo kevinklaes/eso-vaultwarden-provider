@@ -1,0 +1,27 @@
+# Trust a private certificate authority for the connection to Vaultwarden.
+#
+# Add the component to your overlay and create the ConfigMap
+# "eso-vaultwarden-provider-ca" with the key ca.crt holding the CA certificate
+# in PEM form. The system CAs stay trusted as well.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Deployment
+      name: eso-vaultwarden-provider
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --ca-file=/etc/eso-vaultwarden-provider/ca/ca.crt
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: ca
+          mountPath: /etc/eso-vaultwarden-provider/ca
+          readOnly: true
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value:
+          name: ca
+          configMap:
+            name: eso-vaultwarden-provider-ca

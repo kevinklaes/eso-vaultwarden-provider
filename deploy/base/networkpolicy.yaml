@@ -1,0 +1,23 @@
+# Only the External Secrets Operator may call the secret API. Health and
+# metrics are open inside the cluster; they carry no secret data.
+#
+# The policy assumes External Secrets runs in the namespace "external-secrets".
+# Patch the namespaceSelector if yours runs elsewhere. A NetworkPolicy only has
+# an effect if the cluster's network plugin enforces it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: eso-vaultwarden-provider
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: external-secrets
+      ports:
+        - port: api
+    - ports:
+        - port: ops

@@ -1,0 +1,218 @@
+name: Mirror release to GHCR
+
+# Copies a release that is already on Harbor
+# (<HARBOR_REGISTRY>/<HARBOR_PROJECT>/eso-vaultwarden-provider:<tag>) to the
+# public GHCR image ghcr.io/kevinklaes/eso-vaultwarden-provider, by digest, under
+# :<tag> and :<commit sha>. It never rebuilds: the GHCR digest equals the
+# Harbor digest, and the run checks that. Use it for a release published
+# before publish-image.yml copied to GHCR, or while GHCR_TOKEN was unset.
+#
+# Example, for v0.0.1: run it from main with
+#   tag    = v0.0.1
+#   digest = sha256:9293f69bda00eb787be1e24e681af9a322dad648f9b193a78a202ccd02f404eb
+# The digest input is optional; when it is given, the Harbor tag must resolve
+# to it or nothing is copied.
+#
+# Forgejo only: the forge guard keeps the read-only GitHub copy from ever
+# running it. The preflight job checks the inputs and the variables, and
+# fails loudly if one is missing.
+#
+# Set by the maintainer (names only):
+#   HARBOR_USERNAME / HARBOR_PASSWORD  secrets: Harbor robot account that can
+#                                      pull from HARBOR_PROJECT
+#   GHCR_TOKEN                         secret: classic PAT of kevinklaes with
+#                                      write:packages
+#   HARBOR_REGISTRY                    variable: the Harbor host name
+#   HARBOR_PROJECT                     variable: the Harbor project
+#   CI_RUNS_ON_DOCKER                  variable: runner labels as JSON, a
+#                                      runner with a Docker daemon
+#
+# After editing any workflow, run `gh actions-lock` and commit actions.lock
+# with it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag already on Harbor, e.g. v0.0.1"
+        required: true
+        type: string
+      digest:
+        description: "Optional sha256:<64 hex> the Harbor tag must resolve to"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ${{ vars.HARBOR_REGISTRY }}
+  PROJECT: ${{ vars.HARBOR_PROJECT }}
+  IMAGE: eso-vaultwarden-provider
+  GHCR_IMAGE: ghcr.io/kevinklaes/eso-vaultwarden-provider
+  CRANE_VERSION: v0.22.1
+
+jobs:
+  # No secrets and no checkout: only the inputs and variables are checked.
+  # Every problem is reported before the step fails.
+  preflight:
+    name: preflight
+    if: ${{ github.server_url != 'https://github.com' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check inputs and variables
+        env:
+          TAG: ${{ inputs.tag }}
+          DIGEST: ${{ inputs.digest }}
+          REF: ${{ github.ref }}
+          HARBOR: ${{ vars.HARBOR_REGISTRY }}
+          HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT }}
+          DOCKER_RUNNER: ${{ vars.CI_RUNS_ON_DOCKER }}
+        run: |
+          set -euo pipefail
+          fail=0
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::run this workflow from main, not $REF"
+            fail=1
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::input tag '$TAG' is not a release tag like v0.0.1"
+            fail=1
+          fi
+          if [ -n "$DIGEST" ] && ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::input digest '$DIGEST' is not sha256:<64 hex>"
+            fail=1
+          fi
+          if [ -z "$HARBOR" ]; then
+            echo "::error::variable HARBOR_REGISTRY is not set"
+            fail=1
+          fi
+          if [ -z "$HARBOR_PROJECT" ]; then
+            echo "::error::variable HARBOR_PROJECT is not set"
+            fail=1
+          fi
+          if [ -z "$DOCKER_RUNNER" ]; then
+            echo "::error::variable CI_RUNS_ON_DOCKER is not set"
+            fail=1
+          fi
+          exit "$fail"
+
+  mirror:
+    name: mirror
+    needs: preflight
+    if: ${{ github.server_url != 'https://github.com' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_DOCKER || '["docker"]') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Values are only tested for being non-empty, never printed.
+      - name: Check secrets
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          fail=0
+          if [ -z "$GHCR_TOKEN" ]; then
+            echo "::error::secret GHCR_TOKEN is not set; add a classic PAT with write:packages"
+            fail=1
+          fi
+          if [ -z "$HARBOR_USERNAME" ]; then
+            echo "::error::secret HARBOR_USERNAME is not set"
+            fail=1
+          fi
+          if [ -z "$HARBOR_PASSWORD" ]; then
+            echo "::error::secret HARBOR_PASSWORD is not set"
+            fail=1
+          fi
+          exit "$fail"
+
+      # The tags are needed to resolve the release tag to its commit.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The docker runner's nonroot job image has a read-only HOME
+      # (/home/runner), so per-user dirs go under the job's temp dir.
+      - name: Writable per-user dirs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/go-build" "$RUNNER_TEMP/go-mod" "$RUNNER_TEMP/go" "$RUNNER_TEMP/docker"
+          {
+            echo "GOCACHE=$RUNNER_TEMP/go-build"
+            echo "GOMODCACHE=$RUNNER_TEMP/go-mod"
+            echo "GOPATH=$RUNNER_TEMP/go"
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # go install checks the module against sum.golang.org. crane reads the
+      # logins from $DOCKER_CONFIG/config.json, written by login-action.
+      - name: Install crane
+        run: go install "github.com/google/go-containerregistry/cmd/crane@$CRANE_VERSION"
+
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: kevinklaes
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      # Resolve the Harbor tag once, check it against the digest input, then
+      # copy from @digest so a tag that moves meanwhile can't swap the image.
+      - name: Mirror
+        id: mirror
+        env:
+          TAG: ${{ inputs.tag }}
+          WANT: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          crane="$GOPATH/bin/crane"
+          sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")" \
+            || { echo "::error::tag $TAG not found in the repository"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit $sha"; exit 1; }
+          src="$REGISTRY/$PROJECT/$IMAGE:$TAG"
+          digest="$("$crane" digest "$src")"
+          if [ -n "$WANT" ] && [ "$digest" != "$WANT" ]; then
+            echo "::error::$src resolves to $digest, expected $WANT; nothing copied"
+            exit 1
+          fi
+          {
+            printf '%s\n\n' "**Harbor**"
+            printf '%s\n\n' "\`$src@$digest\`"
+            printf '%s\n\n' "commit \`$sha\`"
+            printf '%s\n\n' "**GHCR**"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for name in "$TAG" "$sha"; do
+            dst="$GHCR_IMAGE:$name"
+            "$crane" copy "$REGISTRY/$PROJECT/$IMAGE@$digest" "$dst"
+            got="$("$crane" digest "$dst")"
+            if [ "$got" != "$digest" ]; then
+              echo "::error::$dst has digest $got, Harbor has $digest"
+              exit 1
+            fi
+            echo "$dst"
+            printf '%s\n\n' "\`$dst\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "$GHCR_IMAGE@$digest"
+          printf '%s\n' "\`$GHCR_IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"

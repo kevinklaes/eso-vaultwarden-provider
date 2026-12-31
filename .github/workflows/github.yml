@@ -1,0 +1,49 @@
+name: Build
+
+# The only workflow that runs on GitHub, for the build badge in the README and
+# for pull requests that are opened there: formatting, vet, the unit tests, the
+# manifests and the release scripts. The full checks, with real Vaultwarden
+# releases and a real External Secrets Operator, are in ci.yml and run on the
+# maintainer's server.
+#
+# On that server this job is skipped. It still needs a runner there to say so,
+# hence CI_RUNS_ON; the variable isn't set on GitHub.
+#
+# The other workflows are turned off in GitHub's Actions page: they need the
+# maintainer's runners and a private repository.
+#
+# After editing any workflow, run `gh actions-lock` and commit actions.lock
+# with it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: github-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux (GitHub)
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: make lint
+      - run: make test
+      - run: make manifests
+      - run: make release-scripts

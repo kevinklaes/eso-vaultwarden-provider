@@ -1,0 +1,10 @@
+# Put this directory into the repository Flux watches for your cluster.
+# The credentials Secret is created separately; see docs/install-flux.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - config.yaml
+  - policy.yaml
+  - source.yaml
+  - release.yaml

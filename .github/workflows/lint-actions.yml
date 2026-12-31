@@ -1,0 +1,34 @@
+name: Lint actions
+
+# Workflow security (zizmor) and the actions.lock check, both from
+# kevinklaes/shared-actions (see its README, "Forgejo and Gitea callers").
+# After any workflow edit, run `gh actions-lock` and commit actions.lock with
+# the workflow. Both run on the micro runner (CI_RUNS_ON_MICRO: arm64, 512
+# MiB), else on CI_RUNS_ON; the last fallback is ["small"], never a
+# GitHub-hosted label.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zizmor:
+    uses: kevinklaes/shared-actions/.github/workflows/action-security-check.yml@v1.12.2
+    permissions:
+      contents: read
+    with:
+      runs-on: ${{ vars.CI_RUNS_ON_MICRO || vars.CI_RUNS_ON || '["small"]' }}
+
+  actions-lock:
+    uses: kevinklaes/shared-actions/.github/workflows/actions-lock-check.yml@v1.12.2
+    permissions:
+      contents: read
+    with:
+      runs-on: ${{ vars.CI_RUNS_ON_MICRO || vars.CI_RUNS_ON || '["small"]' }}

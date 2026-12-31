@@ -1,0 +1,59 @@
+# A throwaway Vaultwarden for the end-to-end test. Open sign-ups and no
+# persistent storage: never use this for real data.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vaultwarden
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vaultwarden
+  namespace: vaultwarden
+spec:
+  selector:
+    matchLabels:
+      app: vaultwarden
+  template:
+    metadata:
+      labels:
+        app: vaultwarden
+    spec:
+      containers:
+        - name: vaultwarden
+          image: vaultwarden/server:1.37.5
+          env:
+            - name: SIGNUPS_ALLOWED
+              value: "true"
+            - name: LOGIN_RATELIMIT_MAX_BURST
+              value: "10000"
+            - name: LOGIN_RATELIMIT_SECONDS
+              value: "1"
+            - name: UNAUTHENTICATED_RATELIMIT_MAX_BURST
+              value: "10000"
+            - name: UNAUTHENTICATED_RATELIMIT_SECONDS
+              value: "1"
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /alive
+              port: 80
+            periodSeconds: 2
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vaultwarden
+  namespace: vaultwarden
+spec:
+  selector:
+    app: vaultwarden
+  ports:
+    - port: 80

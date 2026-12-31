@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eso-vaultwarden-provider-config
+  namespace: eso-vaultwarden-provider
+data:
+  # Root URL of your Vaultwarden, without /api.
+  VAULTWARDEN_URL: https://vault.example.com

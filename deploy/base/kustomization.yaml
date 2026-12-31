@@ -1,0 +1,27 @@
+# Base manifests for eso-vaultwarden-provider.
+#
+# The base is not complete on its own. An overlay has to add:
+#
+#   * a namespace (the examples use "eso-vaultwarden-provider"),
+#   * the ConfigMap "eso-vaultwarden-provider-config" with VAULTWARDEN_URL,
+#   * the ConfigMap "eso-vaultwarden-provider-policy" with policy.yaml,
+#   * the Secret "eso-vaultwarden-provider-credentials" with the keys
+#     client-id, client-secret and master-password.
+#
+# See deploy/examples/overlay for a working overlay and docs/install-flux.md
+# for the walkthrough.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+labels:
+  - pairs:
+      app.kubernetes.io/name: eso-vaultwarden-provider
+    includeSelectors: true
+images:
+  - name: eso-vaultwarden-provider
+    newName: ghcr.io/kevinklaes/eso-vaultwarden-provider
+    newTag: v0.0.2

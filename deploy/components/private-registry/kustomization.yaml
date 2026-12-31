@@ -1,0 +1,15 @@
+# Pull the image from a private registry.
+#
+# Add the component to your overlay and create a docker-registry Secret named
+# "eso-vaultwarden-provider-pull" in the provider's namespace.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Deployment
+      name: eso-vaultwarden-provider
+    patch: |-
+      - op: add
+        path: /spec/template/spec/imagePullSecrets
+        value:
+          - name: eso-vaultwarden-provider-pull

@@ -1,0 +1,11 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Three jobs, the two in Lint actions and `specs` in CI, call reusable workflows in kevinklaes/shared-actions, the
+        # owner's own repository.
+        # actions.lock covers actions, not reusable-workflow references (jobs.<id>.uses), so those three lines stay on a
+        # release tag, as the shared-actions README documents. Everything else keeps zizmor's default hash-pin policy,
+        # which the tag pins satisfy through .github/workflows/actions.lock.
+        "kevinklaes/shared-actions/*": ref-pin
+        "*": hash-pin

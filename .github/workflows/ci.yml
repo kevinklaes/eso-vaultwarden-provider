@@ -1,0 +1,343 @@
+name: CI
+
+# Forgejo CI for eso-vaultwarden-provider.
+#
+# unit: every pull request and every push to main, on the `small` runner
+# class (2 CPUs, 1.5 GiB, no Docker). make lint, test, cover, a short fuzz of
+# the encrypted-string parser, make manifests (kubectl kustomize) and make
+# release-scripts (the release job's shell scripts, with a fake curl).
+#
+# specs: the OpenSpec check of openspec/ (make specs), on the micro runner. On
+# a pull request it also fails while a change is not archived.
+#
+# integration, image, e2e: on the `docker` runner class (a job container with
+# its own Docker daemon). They are skipped while CI_RUNS_ON_DOCKER is unset.
+#   integration: the integration tests against each Vaultwarden release the
+#                README's compatibility table lists, run as a service.
+#   image:       the same linux/amd64 build publish-image.yml pushes, without
+#                pushing, so a release never meets a Dockerfile that fails.
+#   e2e:         the image in a kind cluster with External Secrets Operator,
+#                once per major version the compatibility table lists.
+#
+# Set by the maintainer (names only):
+#   CI_RUNS_ON         variable: runner labels as JSON for unit (["small"])
+#   CI_RUNS_ON_MICRO   variable: runner labels as JSON for specs; CI_RUNS_ON
+#                      while it is unset
+#   CI_RUNS_ON_DOCKER  variable: runner labels as JSON, a runner with a Docker
+#                      daemon (["docker"]). While it is unset the Docker jobs
+#                      do not run.
+#
+# After editing any workflow, run `gh actions-lock` and commit actions.lock
+# with it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    name: Lint and unit tests
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # The small slot has 2 CPUs and 1.5 GiB, but Go isn't cgroup-aware and
+    # builds with -p <node CPUs>: parallel compiles and race-detector tests
+    # get OOM-killed that way. -p=2 matches the slot.
+    env:
+      GOFLAGS: -p=2
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # No module cache: nothing restored from a cache shared with pull
+      # requests may feed the image this repository publishes.
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # make manifests runs `kubectl kustomize`; no runner image is assumed to
+      # carry kubectl. Pinned and checked against the published sha256.
+      - name: Install kubectl
+        env:
+          KUBECTL_VERSION: v1.37.4
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          base="https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64"
+          curl -fsSLo kubectl "$base/kubectl"
+          curl -fsSLo kubectl.sha256 "$base/kubectl.sha256"
+          echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c -
+          install -m 0755 kubectl "$bin/kubectl"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/kubectl" version --client
+
+      - name: Formatting and vet
+        run: make lint
+
+      - name: Unit tests
+        run: make test
+
+      - name: Coverage per package
+        run: make cover
+
+      # go test -fuzz starts GOMAXPROCS workers whatever GOFLAGS says;
+      # -parallel=2 keeps them to the slot's two CPUs.
+      - name: Fuzz the parser briefly
+        run: go test ./internal/bwcrypto/ -run '^$' -fuzz FuzzParseEncString -fuzztime 20s -parallel=2
+
+      - name: Manifests render
+        run: make manifests
+
+      - name: Release scripts
+        run: make release-scripts
+
+  # OpenSpec validates openspec/. scripts/check-specs.sh runs the same
+  # checks locally; see "Specs" in the README. No `if:`: a skipped job would
+  # count as green.
+  specs:
+    permissions:
+      contents: read
+    uses: kevinklaes/shared-actions/.github/workflows/openspec-check.yml@v1.12.2
+    with:
+      runs-on: ${{ vars.CI_RUNS_ON_MICRO || vars.CI_RUNS_ON || '["small"]' }}
+      openspec-version: "2.4.1"
+
+  integration:
+    name: Vaultwarden ${{ matrix.vaultwarden }}
+    if: ${{ vars.CI_RUNS_ON_DOCKER != '' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_DOCKER || '["docker"]') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      GOFLAGS: -p=2
+    strategy:
+      fail-fast: false
+      matrix:
+        # The releases the compatibility table in the README lists.
+        vaultwarden: ["1.34.3", "1.35.8", "1.36.0", "1.37.5", "latest"]
+    services:
+      vaultwarden:
+        image: vaultwarden/server:${{ matrix.vaultwarden }}
+        env:
+          SIGNUPS_ALLOWED: "true"
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          # The tests sign in and register far more often than a person
+          # would. A burst above 65535 is ignored by Vaultwarden. The second
+          # pair exists since 1.37; older releases ignore it.
+          LOGIN_RATELIMIT_MAX_BURST: "10000"
+          LOGIN_RATELIMIT_SECONDS: "1"
+          UNAUTHENTICATED_RATELIMIT_MAX_BURST: "10000"
+          UNAUTHENTICATED_RATELIMIT_SECONDS: "1"
+        # A random host port, so legs scheduled on one host cannot collide.
+        ports:
+          - "80"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # The docker runner's nonroot job image has a read-only HOME
+      # (/home/runner), so per-user dirs go under the job's temp dir.
+      - name: Writable per-user dirs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/go-build" "$RUNNER_TEMP/go-mod" "$RUNNER_TEMP/go"
+          {
+            echo "GOCACHE=$RUNNER_TEMP/go-build"
+            echo "GOMODCACHE=$RUNNER_TEMP/go-mod"
+            echo "GOPATH=$RUNNER_TEMP/go"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # On act_runner the job runs in a container on the service network, so
+      # 127.0.0.1 is the job container, not the service. Try the service's
+      # hostname first, then the mapped host port, and hand the first that
+      # answers to make integration as VW_URL.
+      - name: Locate Vaultwarden
+        env:
+          VW_PORT: ${{ job.services.vaultwarden.ports['80'] }}
+        run: |
+          set -u
+          candidates="vaultwarden:80"
+          if [ -n "$VW_PORT" ]; then
+            candidates="$candidates 127.0.0.1:$VW_PORT"
+          fi
+          for _ in $(seq 1 60); do
+            for hp in $candidates; do
+              if curl -fsS -m 2 "http://$hp/alive" >/dev/null 2>&1; then
+                echo "Vaultwarden answers at http://$hp"
+                echo "VW_URL=http://$hp" >> "$GITHUB_ENV"
+                exit 0
+              fi
+            done
+            sleep 1
+          done
+          echo "::error::Vaultwarden did not answer /alive at: $candidates"
+          exit 1
+
+      - name: Integration tests
+        run: make integration
+
+  image:
+    name: Image builds for linux/amd64
+    if: ${{ vars.CI_RUNS_ON_DOCKER != '' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_DOCKER || '["docker"]') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # The docker runner's nonroot job image has a read-only HOME
+      # (/home/runner), so per-user dirs go under the job's temp dir.
+      - name: Writable per-user dirs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/docker"
+          {
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"
+          } >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      # The same build publish-image.yml runs, without pushing.
+      - uses: docker/build-push-action@v7.4.0
+        name: Build without pushing
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          build-args: VERSION=ci
+
+  e2e:
+    name: End to end with External Secrets ${{ matrix.external-secrets }}
+    if: ${{ vars.CI_RUNS_ON_DOCKER != '' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON_DOCKER || '["docker"]') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      GOFLAGS: -p=2
+      KIND_CONFIG: test/e2e/kind-ci.yaml
+      # All jobs share one Docker daemon, so each needs a cluster name of its
+      # own. With a shared name one job deletes the cluster under the other.
+      CLUSTER: e2e-${{ github.run_id }}-${{ matrix.external-secrets }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The newest chart of each major version the compatibility table in
+        # the README lists. Change them together.
+        external-secrets: ["2.15.0", "3.0.0"]
+    # The job container and the kind node are sibling containers in the
+    # runner's dind sidecar; ports the node publishes are reachable at
+    # $CI_SERVICE_HOST (the dind bridge gateway), never at the job's
+    # 127.0.0.1. So kind publishes its API server on 0.0.0.0 at a port that
+    # Docker picks ($KIND_CONFIG), and the kubeconfig is pointed at
+    # https://$CI_SERVICE_HOST:<port> with tls-server-name localhost, a name
+    # in kind's API server certificate. TLS verification stays on.
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # The docker runner's nonroot job image has a read-only HOME
+      # (/home/runner). This job moves HOME itself under the job's temp dir,
+      # so kind, Helm and kubectl write there, and still names the Go, Docker
+      # and kubeconfig paths explicitly.
+      - name: Writable per-user dirs
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/home"
+          mkdir -p "$home/.kube" "$RUNNER_TEMP/go-build" "$RUNNER_TEMP/go-mod" \
+            "$RUNNER_TEMP/go" "$RUNNER_TEMP/docker"
+          {
+            echo "HOME=$home"
+            echo "KUBECONFIG=$home/.kube/config"
+            echo "GOCACHE=$RUNNER_TEMP/go-build"
+            echo "GOMODCACHE=$RUNNER_TEMP/go-mod"
+            echo "GOPATH=$RUNNER_TEMP/go"
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the image
+        run: docker build --build-arg VERSION=e2e -t eso-vaultwarden-provider:e2e .
+
+      - name: Create a kind cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          version: v0.33.0
+          kubectl_version: v1.38.0
+          cluster_name: ${{ env.CLUSTER }}
+          config: ${{ env.KIND_CONFIG }}
+
+      - name: Point kubectl at the kind API through the dind gateway
+        run: |
+          set -euo pipefail
+          if [ -z "${CI_SERVICE_HOST:-}" ]; then
+            echo "::error::CI_SERVICE_HOST is not set, so the job cannot reach the kind API server published in the dind sidecar"
+            exit 1
+          fi
+          port="$(docker port "$CLUSTER-control-plane" 6443/tcp | awk -F: 'NR == 1 { print $NF }')"
+          if [ -z "$port" ]; then
+            echo "::error::the kind node publishes no port for its API server"
+            exit 1
+          fi
+          server="https://${CI_SERVICE_HOST}:${port}"
+          kubectl config set-cluster "kind-$CLUSTER" --server="$server" --tls-server-name=localhost
+          deadline=$((SECONDS + 60))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if kubectl --context "kind-$CLUSTER" get --raw /readyz --request-timeout=5s >/dev/null 2>&1; then
+              echo "The kind API server answers at $server"
+              exit 0
+            fi
+            sleep 2
+          done
+          kubectl config view --minify --context "kind-$CLUSTER" || true
+          kubectl --context "kind-$CLUSTER" get --raw /readyz --request-timeout=5s || true
+          echo "::error::the kind API server did not answer at $server within 60s"
+          exit 1
+
+      - name: Load the image
+        run: kind load docker-image eso-vaultwarden-provider:e2e --name "$CLUSTER"
+
+      - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v4.3.3
+
+      - name: Install External Secrets Operator
+        env:
+          ESO_VERSION: ${{ matrix.external-secrets }}
+        run: |
+          helm repo add external-secrets https://charts.external-secrets.io
+          helm install external-secrets external-secrets/external-secrets \
+            --version "$ESO_VERSION" \
+            --namespace external-secrets --create-namespace --wait --timeout 5m
+          helm list -n external-secrets
+
+      - name: End-to-end test
+        run: make e2e

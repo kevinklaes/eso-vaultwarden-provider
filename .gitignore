@@ -1,0 +1,29 @@
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+.env
+# Never commit real credentials or tokens.
+/credentials/
+*.token
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
+
+# Local tooling
+.beads/*
+!.beads/identity.toml
+.gc/
+.claude/skills/
+worktrees/
+
+# Local build notes, never committed
+/plans/
+
+# Beads issue tracking (local to the maintainer, not part of the project)
+.beads/
