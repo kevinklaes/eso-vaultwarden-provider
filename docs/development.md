@@ -204,14 +204,14 @@ test server sends.
    job in step 4 reads it.
 2. Wait for CI on that commit to pass; it includes a build of the image for
    linux/amd64. Then tag the commit and push the tag to Forgejo (`origin`):
-   `git tag v0.0.3 && git push origin v0.0.3`. Instead of pushing from a
+   `git tag v0.0.4 && git push origin v0.0.4`. Instead of pushing from a
    clone, you can create the tag on Forgejo under **Releases**, with target
    `main`. Tag each version once; it has no image until its tag is pushed.
    Wait for the *Publish image* run to turn green before announcing the
    version.
 3. The *Publish image* workflow runs the unit tests and pushes the image to
    `<HARBOR_REGISTRY>/<HARBOR_PROJECT>/eso-vaultwarden-provider`, tagged
-   `v0.0.3` and with the commit's sha, for linux/amd64 only.
+   `v0.0.4` and with the commit's sha, for linux/amd64 only.
    Then it copies the image by digest to
    `ghcr.io/kevinklaes/eso-vaultwarden-provider` with the same tags. Every
    push to `main` also gets a `:<commit sha>` image. The run's summary
@@ -226,7 +226,7 @@ test server sends.
    section in `CHANGELOG.md`, or an empty one, fails this job after the image
    is pushed. The job reads `CHANGELOG.md` at the tag, so the fix is a new
    patch version with its section. `make release-scripts` tests the job's
-   scripts locally, and `sh hack/changelog-section.sh v0.0.3` prints what the
+   scripts locally, and `sh hack/changelog-section.sh v0.0.4` prints what the
    body starts with.
 5. After *release*, the *github-release* job of the same run creates the
    release for the tag on the GitHub copy

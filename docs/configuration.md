@@ -77,9 +77,9 @@ the old one.
 ## Policy file
 
 The policy says who may read what. It is YAML and it is checked strictly: an
-unknown key, an empty `namespaces` list, an id that is not an id or a
-placeholder left in the file is an error, so that a typo cannot silently drop
-a restriction or leave a grant that never matches. A file that fails the check
+unknown key, an empty `namespaces` list, an empty entry in any list, an id that
+is not an id or a placeholder left in the file is an error, so that a typo
+cannot silently drop a restriction or leave a grant that never matches. A file that fails the check
 stops the provider at start; at a reload the previous policy stays in force.
 
 ```yaml
@@ -127,7 +127,7 @@ Without a matching grant, nothing.
 
 | Key | Meaning |
 | --- | --- |
-| `namespaces` | Optional. The grant applies only to requests carrying one of these Kubernetes namespaces. An entry is a namespace name and may use the wildcards `*` (any run of characters) and `?` (one character), for example `team-*`. Brackets and other pattern syntax are rejected. Without the key, the grant applies to every request of the store; a key that is present but lists nothing is an error, because it would read as "no namespace" and mean "every namespace". |
+| `namespaces` | Optional. The grant applies only to requests carrying one of these Kubernetes namespaces. An entry is a namespace name and may use the wildcards `*` (any run of characters) and `?` (one character), for example `team-*`. Brackets and other pattern syntax are rejected. Without the key, the grant applies to every request of the store; a key that is present but lists nothing is an error, because it would read as "no namespace" and mean "every namespace". An entry with nothing after its dash (also `- # prod`, `null`, `~` or `""`) is an error for the same reason. |
 | `personal` | `true` allows the items in the service account's personal vault. |
 | `organizations` | A list of `{id, collections}`. `id` is the organization's id; a name or a wildcard is not accepted. `collections` is a list of collection ids, or `["*"]` for every collection of that organization the service account can read. Ids are the UUIDs from the web vault's address bar; upper and lower case are the same. |
 

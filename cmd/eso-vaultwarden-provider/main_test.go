@@ -8,8 +8,8 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -300,87 +300,125 @@ func TestHTTPClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+// reloading is a policy file that reloadPolicy reads every few milliseconds.
+type reloading struct {
+	t       *testing.T
+	file    string
+	current atomic.Pointer[policy.Policy]
+	reg     *metrics.Registry
+}
+
+// startReloading writes doc as the policy file, loads it and reloads it until
+// the test ends.
+func startReloading(t *testing.T, doc string) *reloading {
+	t.Helper()
+	r := &reloading{t: t, file: filepath.Join(t.TempDir(), "policy.yaml"), reg: metrics.NewRegistry()}
+	r.write(doc)
+	pol, err := policy.Load(r.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.current.Store(pol)
+
+	failures := r.reg.NewCounter("failures_total", "Failures.")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		reloadPolicy(ctx, r.file, 5*time.Millisecond, &r.current, logger, failures)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return r
+}
+
+// write replaces the policy file in one step.
+func (r *reloading) write(doc string) {
+	r.t.Helper()
+	tmp := r.file + ".tmp"
+	if err := os.WriteFile(tmp, []byte(doc), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.Rename(tmp, r.file); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *reloading) waitFor(what string, cond func() bool) {
+	r.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// failed reports whether a failed reload was counted.
+func (r *reloading) failed() bool {
+	var b strings.Builder
+	_, _ = r.reg.WriteTo(&b)
+	return !strings.Contains(b.String(), "failures_total 0") && strings.Contains(b.String(), "failures_total ")
+}
+
 func TestReloadPolicy(t *testing.T) {
 	const (
 		tokenOne = "token-one-0123456789abcdef0123456789abcdef"
 		tokenTwo = "token-two-0123456789abcdef0123456789abcdef"
 	)
-	file := filepath.Join(t.TempDir(), "policy.yaml")
-	write := func(doc string) {
-		tmp := file + ".tmp"
-		if err := os.WriteFile(tmp, []byte(doc), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(tmp, file); err != nil {
-			t.Fatal(err)
-		}
-	}
 	doc := func(token string) string {
 		return "stores:\n  - {name: s, tokenHash: \"" + policy.HashToken(token) + "\", grants: [{personal: true}]}\n"
 	}
-	write(doc(tokenOne))
-	pol, err := policy.Load(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var current atomic.Pointer[policy.Policy]
-	current.Store(pol)
-
-	var logs bytes.Buffer
-	reg := metrics.NewRegistry()
-	failures := reg.NewCounter("failures_total", "Failures.")
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		reloadPolicy(ctx, file, 5*time.Millisecond, &current, slog.New(slog.NewTextHandler(&syncWriter{w: &logs}, nil)), failures)
-		close(done)
-	}()
+	r := startReloading(t, doc(tokenOne))
 	accepts := func(token string) bool {
-		_, ok := current.Load().Authenticate(token)
+		_, ok := r.current.Load().Authenticate(token)
 		return ok
 	}
-	waitFor := func(what string, cond func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for !cond() {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", what)
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	}
 
-	write(doc(tokenTwo))
-	waitFor("the new policy", func() bool { return accepts(tokenTwo) && !accepts(tokenOne) })
+	r.write(doc(tokenTwo))
+	r.waitFor("the new policy", func() bool { return accepts(tokenTwo) && !accepts(tokenOne) })
 
 	// A broken file keeps the previous policy in force.
-	write("stores: [")
-	waitFor("a counted failure", func() bool {
-		var b strings.Builder
-		_, _ = reg.WriteTo(&b)
-		return !strings.Contains(b.String(), "failures_total 0") && strings.Contains(b.String(), "failures_total ")
-	})
+	r.write("stores: [")
+	r.waitFor("a counted failure", r.failed)
 	if !accepts(tokenTwo) {
 		t.Error("a broken policy file replaced the working policy")
 	}
 
-	write(doc(tokenOne))
-	waitFor("recovery", func() bool { return accepts(tokenOne) })
-	cancel()
-	<-done
+	r.write(doc(tokenOne))
+	r.waitFor("recovery", func() bool { return accepts(tokenOne) })
 }
 
-// syncWriter makes a bytes.Buffer safe to share with the logger goroutine.
-type syncWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+// Commenting out the only namespace of a grant must not open it to all others.
+func TestReloadKeepsTheLimitToNamespaces(t *testing.T) {
+	const token = "token-one-0123456789abcdef0123456789abcdef"
+	doc := func(entry string) string {
+		return "stores:\n  - name: s\n    tokenHash: \"" + policy.HashToken(token) + "\"\n" +
+			"    grants:\n      - personal: true\n        namespaces:\n          - " + entry + "\n"
+	}
+	r := startReloading(t, doc("prod"))
+	r.write(doc("# prod"))
+	r.waitFor("a counted failure", r.failed)
+
+	s, ok := r.current.Load().Authenticate(token)
+	if !ok {
+		t.Fatal("the token is no longer accepted")
+	}
+	if !s.Scope("dev").Empty() {
+		t.Error("the grant applies to another namespace")
+	}
+	if s.Scope("prod").Empty() {
+		t.Error("the grant no longer applies to its own namespace")
+	}
 }
 
-func (s *syncWriter) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.w.Write(p)
-}
+// nobodyListens is an address that refuses connections. Its port is reserved and
+// never handed out for port 0, so no other listener gets it by chance.
+const nobodyListens = "127.0.0.1:1023"
 
 // serveArgs writes credentials and a policy for token and returns the flags
 // that point run at them. Nothing listens at the Vaultwarden address.
@@ -401,24 +439,9 @@ func serveArgs(t *testing.T, token string) (dir string, args []string) {
 		}
 	}
 	return dir, []string{
-		"--vaultwarden-url", "http://" + freeAddrs(t, 1)[0], "--allow-http",
+		"--vaultwarden-url", "http://" + nobodyListens, "--allow-http",
 		"--credentials-dir", dir, "--policy-file", filepath.Join(dir, "policy.yaml"),
 	}
-}
-
-// freeAddrs returns n different local addresses nothing listens on.
-func freeAddrs(t *testing.T, n int) []string {
-	t.Helper()
-	addrs := make([]string, n)
-	for i := range addrs {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer l.Close() // all at the end, so that no address comes twice
-		addrs[i] = l.Addr().String()
-	}
-	return addrs
 }
 
 // writeCertificate writes a self-signed certificate for 127.0.0.1 and returns
@@ -482,41 +505,10 @@ func TestRunWithVaultwardenDown(t *testing.T) {
 		return resp.StatusCode, string(body), err
 	}
 
-	var api, ops string
-	done := make(chan error, 1)
-	// Another process can take a free port before run does: try new ones.
-	start := func() bool {
-		addrs := freeAddrs(t, 2)
-		api, ops = addrs[0], addrs[1]
-		go func() { done <- run(append(args, "--listen-address", api, "--ops-listen-address", ops)) }()
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			select {
-			case err := <-done:
-				if errors.Is(err, syscall.EADDRINUSE) {
-					return false
-				}
-				t.Fatalf("run ended early: %v", err)
-			default:
-			}
-			if code, body, err := get("http://" + ops + "/healthz"); err == nil {
-				if code != 200 || body != "ok\n" {
-					t.Errorf("/healthz before the first sync: %d %q", code, body)
-				}
-				return true
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("the operations port does not answer")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+	p, api, ops := startListening(t, nil, args...)
+	if code, body, err := get("http://" + ops + "/healthz"); err != nil || code != 200 || body != "ok\n" {
+		t.Errorf("/healthz before the first sync: %d %q %v", code, body, err)
 	}
-	for attempt := 1; !start(); attempt++ {
-		if attempt == 5 {
-			t.Fatal("no free ports")
-		}
-	}
-
 	if code, body, err := get("http://" + ops + "/readyz"); err != nil || code != 503 || !strings.Contains(body, "not been synced") {
 		t.Errorf("/readyz: %d %q %v", code, body, err)
 	}
@@ -541,17 +533,11 @@ func TestRunWithVaultwardenDown(t *testing.T) {
 		t.Errorf("plain HTTP on the TLS port: %d %q", code, body)
 	}
 
-	// run handles the signal by now, because its endpoints answer.
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("run after SIGTERM = %v", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("run ignored SIGTERM")
+	if code := p.wait(t); code != 0 {
+		t.Errorf("exit code %d after SIGTERM:\n%s", code, p.output())
 	}
 }
 
@@ -664,37 +650,47 @@ func startProvider(t *testing.T, env []string, args ...string) *providerProcess 
 	return p
 }
 
-// startListening starts the provider on free ports and waits until it
-// answers. Another process can take a port first: then it tries new ones.
+// startListening starts the provider on ports that the system picks, reads them
+// from its "started" line and checks that it answers.
 func startListening(t *testing.T, env []string, args ...string) (p *providerProcess, api, ops string) {
 	t.Helper()
-	for range 5 {
-		addrs := freeAddrs(t, 2)
-		api, ops = addrs[0], addrs[1]
-		p = startProvider(t, env, append(args[:len(args):len(args)], "--listen-address", api, "--ops-listen-address", ops)...)
-		deadline := time.Now().Add(20 * time.Second)
-		for running := true; running; {
-			select {
-			case <-p.done:
-				if !strings.Contains(p.output(), syscall.EADDRINUSE.Error()) {
-					t.Fatalf("the provider ended early:\n%s", p.output())
-				}
-				running = false
-				continue
-			default:
-			}
-			if resp, err := http.Get("http://" + ops + "/healthz"); err == nil {
-				resp.Body.Close()
-				return p, api, ops
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("the operations port does not answer:\n%s", p.output())
-			}
-			time.Sleep(5 * time.Millisecond)
+	p = startProvider(t, env, append(args[:len(args):len(args)], "--listen-address", "127.0.0.1:0", "--ops-listen-address", "127.0.0.1:0")...)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		select {
+		case <-p.done:
+			t.Fatalf("the provider ended early:\n%s", p.output())
+		default:
+		}
+		var ok bool
+		if api, ops, ok = startedAddrs(p.output()); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the provider does not say that it started:\n%s", p.output())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// A connection kept open here could delay the provider's shutdown by seconds.
+	client := http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get("http://" + ops + "/healthz")
+	if err != nil {
+		t.Fatalf("the operations port does not answer: %v\n%s", err, p.output())
+	}
+	resp.Body.Close()
+	return p, api, ops
+}
+
+// startedAddrs returns the addresses in the "started" line of a log, once the
+// line is complete.
+func startedAddrs(log string) (api, ops string, ok bool) {
+	for line := range strings.Lines(log) {
+		var entry struct{ Msg, API, Ops string }
+		if strings.HasSuffix(line, "\n") && json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "started" {
+			return entry.API, entry.Ops, true
 		}
 	}
-	t.Fatal("no free ports")
-	return nil, "", ""
+	return "", "", false
 }
 
 // checkHoldsNone reports every value that output holds as it is written,

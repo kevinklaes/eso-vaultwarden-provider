@@ -42,9 +42,9 @@ cannot be reversed and the file is safe to commit.
 - A denied item is answered exactly like a missing one, so a caller cannot
   probe which items exist outside its scope.
 - The policy file is checked strictly. An unknown key, a `namespaces` key
-  that lists nothing, a namespace pattern with anything but `*` and `?` as
-  wildcards, and an organization or collection id that is not an id are all
-  errors. A policy file that fails to load never replaces the policy in force.
+  that lists nothing, an empty entry in any list, a namespace pattern with
+  anything but `*` and `?` as wildcards, and an organization or collection id
+  that is not an id are all errors. A policy file that fails to load never replaces the policy in force.
 
 ### Namespaced grants
 
@@ -126,9 +126,10 @@ provider's `caBundle` or `caProvider`.
   empty vault.
 - **Log secrets.** Logs contain item keys, property names, namespaces, store
   names and status codes, never values or tokens. Of the Vaultwarden URL they
-  show the address, never a login in it, and an error in the policy never
-  repeats a `tokenHash` or `tokenFile` value. Item names do appear in logs; if
-  the names themselves are sensitive, address items by id.
+  show the address, never a login in it. An error in the policy never repeats a
+  `tokenHash` or `tokenFile` value, a value that cannot be read, or a key that
+  can be a token. Item names do appear in logs; if the names themselves are
+  sensitive, address items by id.
 
 ## "Hide passwords" is not a boundary
 
@@ -157,7 +158,7 @@ the service account instead.
 
 - Three dependencies beyond the Go standard library: `golang.org/x/crypto`
   (Argon2id, HKDF, PBKDF2), its dependency `golang.org/x/sys`, and
-  `go.yaml.in/yaml/v3` for the policy file.
+  `go.yaml.in/yaml/v4` for the policy file.
 - The image is built from source by the release workflow on
   `gcr.io/distroless/static`, which has no shell and no package manager.
 - No code is taken from Vaultwarden or the Bitwarden clients. The protocol

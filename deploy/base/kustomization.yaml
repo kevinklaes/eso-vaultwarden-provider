@@ -24,4 +24,4 @@ labels:
 images:
   - name: eso-vaultwarden-provider
     newName: ghcr.io/kevinklaes/eso-vaultwarden-provider
-    newTag: v0.0.3
+    newTag: v0.0.4

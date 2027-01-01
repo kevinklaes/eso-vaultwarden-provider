@@ -6,6 +6,52 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.0.4] - 2027-01-01
+
+Updating needs no change, except in a policy that has an empty entry in a list.
+
+### Security
+
+- **A grant whose only namespace was empty applied to every namespace.** In
+  0.0.3 and before, an entry under `namespaces` with nothing after its dash was
+  dropped. When no other entry was left, the store's token could read the items
+  of that grant for any namespace. This happens easily when the name is
+  commented out:
+
+  ```yaml
+  namespaces:
+    - # prod
+  ```
+
+  To find it in your policy, look under `namespaces` for an entry with nothing
+  or only a comment after its dash, or with `null` or `~`. Write the namespace
+  there, or remove the whole grant if nobody should have it. Don't remove only
+  the `namespaces` key: a grant without it applies to every namespace.
+
+  The provider now refuses such a policy. At start it stops with an error that
+  gives the line. A provider that is already running keeps the previous policy
+  and logs the error.
+- An empty entry is refused in every list of the policy, also beside valid ones:
+  `namespaces`, `collections`, `organizations`, `grants` and `stores`.
+- Two rare ways to write a grant had the same effect and are refused too: an
+  empty `namespaces` list in a grant with the YAML tag `!!null`, and one whose
+  key is written as a YAML alias.
+
+### Fixed
+
+- Errors about the policy no longer repeat a key that can be a token, for
+  example when the space after `tokenHash:` is missing, or the start of a value
+  of the wrong type. They give the line.
+
+### Changed
+
+- The policy is read with version 4 of the YAML library. A policy without empty
+  entries grants the same as before. Only very unusual files are newly refused,
+  such as `personal` with a YAML tag that is not for true or false, or a chain of
+  more than a hundred stores that each merge the one before.
+- Several mistakes in a policy are reported on one line, separated by
+  semicolons.
+
 ## [0.0.3] - 2026-12-30
 
 The first release in the public repository. 0.0.1 and 0.0.2 came out before
@@ -110,4 +156,5 @@ First version.
 - Tested against Vaultwarden 1.34.3, 1.35.8, 1.36.0 and 1.37.5 and against
   External Secrets Operator 2.15.
 
+[0.0.4]: https://github.com/kevinklaes/eso-vaultwarden-provider/releases/tag/v0.0.4
 [0.0.3]: https://github.com/kevinklaes/eso-vaultwarden-provider/releases/tag/v0.0.3

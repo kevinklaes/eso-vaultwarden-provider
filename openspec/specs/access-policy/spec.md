@@ -177,10 +177,11 @@ that says so.
 
 ### Requirement: An invalid policy is refused as a whole
 
-The provider SHALL accept a policy file only when all of it is valid, and SHALL NOT use the valid part
-of an invalid one. For a mistake in a store, the error SHALL name the store or the line to look at. A
-value of `tokenHash` or `tokenFile` SHALL NOT be repeated in it, nor in the log of a failed reload. For a
-token file that cannot be read, the error SHALL name the store and the cause.
+The provider SHALL accept a policy file only when all of it is valid, and SHALL NOT use the valid part of an
+invalid one. For a mistake in a store, the error SHALL give the cause and name the store or the line. Neither
+the error nor the log of a failed reload SHALL repeat a value of `tokenHash` or `tokenFile`, a value that
+cannot be read or has the wrong type, or a key that does not look like a mistyped name. An empty entry in a
+list SHALL be a mistake.
 
 #### Scenario: Unknown key
 
@@ -193,6 +194,30 @@ token file that cannot be read, the error SHALL name the store and the cause.
 - **WHEN** a grant has the key `namespaces` with nothing in it, for example because the last entry was
   commented out
 - **THEN** the policy is refused, and the grant is not read as "every namespace"
+
+#### Scenario: Empty entry as the only namespace
+
+- **WHEN** the only entry of `namespaces` has nothing after its dash, for example because the name was
+  commented out, or is null, an empty text or only spaces
+- **THEN** the policy is refused with an error that gives the line, and the grant is not read as "every
+  namespace"
+
+#### Scenario: Empty entry among others
+
+- **WHEN** `namespaces` has an empty entry beside valid ones
+- **THEN** the policy is refused with an error that gives the line of the empty entry
+
+#### Scenario: Empty entry in another list
+
+- **WHEN** `stores`, `grants`, `organizations` or `collections` has an empty entry, alone or beside valid ones
+- **THEN** the policy is refused with an error that gives the line of the empty entry
+
+#### Scenario: Namespace emptied while the provider runs
+
+- **GIVEN** a running provider with a store whose only grant is limited to the namespace `prod`
+- **WHEN** the policy file is replaced by one in which that entry is emptied
+- **THEN** the previous policy keeps deciding: a request with the namespace `dev` still gets 404, and one with
+  `prod` is still served
 
 #### Scenario: Name in place of an id
 
@@ -238,8 +263,31 @@ token file that cannot be read, the error SHALL name the store and the cause.
 #### Scenario: Token that YAML cannot read
 
 - **WHEN** the value of `tokenHash` or `tokenFile` starts with `*`, or has a tag that it does not fit
-- **THEN** the policy is refused with an error that says what is wrong and does not repeat the value, with
-  the line where the YAML decoder gives one
+- **THEN** the policy is refused with an error that gives the line, says what is wrong and does not repeat the
+  value
+
+#### Scenario: Value of the wrong type
+
+- **WHEN** a token stands where the format wants a list, a mapping, or true or false
+- **THEN** the policy is refused with an error that gives the line and what belongs there, and holds no part
+  of the token
+
+#### Scenario: Token as a key
+
+- **WHEN** a token is written as a key, for example because the space after the colon of `tokenHash:` was
+  forgotten
+- **THEN** the policy is refused with an error that gives the line and does not repeat the key
+
+#### Scenario: Key given twice
+
+- **WHEN** the file, a store, a grant or an organization has the same key twice
+- **THEN** the policy is refused with an error that gives the line
+
+#### Scenario: File that is not valid YAML
+
+- **WHEN** the file breaks the rules of YAML, for example with a quote that is never closed
+- **THEN** the policy is refused with an error that gives the line where the YAML decoder knows it, and holds
+  no part of the file
 
 ### Requirement: The policy is reloaded while the provider runs
 

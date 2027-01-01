@@ -39,7 +39,7 @@ import (
 	"regexp"
 	"strings"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/kevinklaes/eso-vaultwarden-provider/internal/secretfile"
 )
@@ -77,9 +77,9 @@ type Grant struct {
 	// Kubernetes namespaces. Entries may use the wildcards "*" (any run of
 	// characters) and "?" (one character), for example "team-*". A grant
 	// without the key applies to every request, with or without a namespace.
-	// The key must not be present but empty: that is what is left when the
-	// last entry is deleted or commented out, and reading it as "every
-	// namespace" would silently widen the grant.
+	// The key must not be present but empty, and no entry may be empty: that
+	// is what is left when the last entry is deleted or commented out, and
+	// reading it as "every namespace" would silently widen the grant.
 	Namespaces []string `yaml:"namespaces,omitempty" json:"namespaces,omitempty"`
 	// Personal allows the items in the service account's personal vault.
 	Personal bool `yaml:"personal,omitempty" json:"personal,omitempty"`
@@ -87,31 +87,23 @@ type Grant struct {
 	Organizations []OrganizationGrant `yaml:"organizations,omitempty" json:"organizations,omitempty"`
 }
 
-// UnmarshalYAML decodes a grant strictly: unknown keys are errors, and a
-// "namespaces" key without entries is an error rather than "no restriction".
+// UnmarshalYAML decodes a grant on its own. That gives each grant its own count
+// against the library's limit on aliases, so that many stores can share a large
+// list of grants. It also repeats, as a second lock, what checkDocument found
+// before: unknown keys are errors, and so is a "namespaces" key without entries,
+// which would otherwise read as "no restriction".
 func (g *Grant) UnmarshalYAML(node *yaml.Node) error {
-	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("line %d: a grant must be a mapping", node.Line)
-	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i], node.Content[i+1]
-		switch key.Value {
-		case "namespaces":
-			if value.Kind != yaml.SequenceNode || len(value.Content) == 0 {
-				return fmt.Errorf("line %d: namespaces is present but lists nothing; list namespaces, or remove the key to apply the grant to every namespace", key.Line)
-			}
-		case "personal", "organizations":
-		default:
-			return fmt.Errorf("line %d: field %s not found in a grant", key.Line, key.Value)
+		if name, _ := keyName(key); name != "namespaces" && key.Value != "namespaces" {
+			continue
+		}
+		if value.Kind != yaml.SequenceNode || len(value.Content) == 0 {
+			return errors.New(listsNothing)
 		}
 	}
-	type plain Grant // drops the method, so Decode does not recurse
-	var p plain
-	if err := node.Decode(&p); err != nil {
-		return err
-	}
-	*g = Grant(p)
-	return nil
+	type plain Grant // drops the method, so Load does not recurse
+	return node.Load((*plain)(g), yaml.WithV3Defaults(), yaml.WithKnownFields())
 }
 
 // namespacePattern is what a namespaces entry may consist of: the characters
@@ -134,27 +126,11 @@ type OrganizationGrant struct {
 	Collections []string `yaml:"collections" json:"collections"`
 }
 
-// UnmarshalYAML decodes an organization grant strictly. It is needed because
-// Grant decodes itself, and the decoder's strictness does not reach through a
-// custom decoder.
+// UnmarshalYAML decodes an organization grant on its own, for the same reasons
+// as that of Grant.
 func (o *OrganizationGrant) UnmarshalYAML(node *yaml.Node) error {
-	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("line %d: an organization must be a mapping", node.Line)
-	}
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		switch key := node.Content[i]; key.Value {
-		case "id", "collections":
-		default:
-			return fmt.Errorf("line %d: field %s not found in an organization", key.Line, key.Value)
-		}
-	}
 	type plain OrganizationGrant
-	var p plain
-	if err := node.Decode(&p); err != nil {
-		return err
-	}
-	*o = OrganizationGrant(p)
-	return nil
+	return node.Load((*plain)(o), yaml.WithV3Defaults(), yaml.WithKnownFields())
 }
 
 // Policy is a validated, immutable policy.
@@ -182,13 +158,9 @@ func Load(file string) (*Policy, error) {
 
 // Parse validates a policy. baseDir resolves relative tokenFile entries.
 func Parse(data []byte, baseDir string) (*Policy, error) {
-	var f File
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	// An empty document decodes to io.EOF; report it as a policy without
-	// stores rather than as a read error.
-	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("policy: %w", withoutValue(err))
+	f, err := decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("policy: %w", err)
 	}
 	if len(f.Stores) == 0 {
 		return nil, errors.New("policy: no stores defined")
@@ -224,27 +196,24 @@ func Parse(data []byte, baseDir string) (*Policy, error) {
 	return p, nil
 }
 
-// withoutValue returns the decoder's error err, with a text of its own in place
-// of each message that repeats a value: the value can be a token.
-func withoutValue(err error) error {
-	var typeErr *yaml.TypeError
-	switch msg := err.Error(); {
-	case strings.HasPrefix(msg, "yaml: unknown anchor"):
-		return errors.New(`a value starts with "*", which YAML reads as an alias; put the value in quotes`)
-	case strings.HasPrefix(msg, "yaml: cannot decode"):
-		return errors.New(`a value does not fit its "!!" tag; remove the tag, or put the value in quotes`)
-	case errors.As(err, &typeErr):
-		out := &yaml.TypeError{Errors: make([]string, len(typeErr.Errors))}
-		for i, entry := range typeErr.Errors {
-			if strings.HasSuffix(entry, " into string") {
-				line, _, _ := strings.Cut(entry, ":") // "line <n>"
-				entry = line + ": a value must be text"
-			}
-			out.Errors[i] = entry
-		}
-		return out
+// decode reads the first YAML document of a policy. An empty one has no stores.
+func decode(data []byte) (f File, err error) {
+	var doc yaml.Node
+	switch err := yaml.NewDecoder(bytes.NewReader(data)).Decode(&doc); {
+	case errors.Is(err, io.EOF):
+		return f, nil
+	case err != nil:
+		return f, syntaxError(err)
 	}
-	return err
+	if err := checkDocument(&doc); err != nil {
+		return f, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&f); err != nil {
+		return f, decodeError(err)
+	}
+	return f, nil
 }
 
 func tokenHash(spec StoreSpec, baseDir string) (hash [sha256.Size]byte, err error) {
@@ -285,6 +254,11 @@ func normalizeGrants(in []Grant) ([]Grant, error) {
 	out := make([]Grant, 0, len(in))
 	for i, g := range in {
 		n := Grant{Personal: g.Personal}
+		if g.Namespaces != nil && len(g.Namespaces) == 0 {
+			// The decoder dropped every entry. checkDocument refuses such a
+			// list; this is the second lock.
+			return nil, fmt.Errorf("grant #%d: %s", i+1, listsNothing)
+		}
 		for _, ns := range g.Namespaces {
 			if ns == "" {
 				return nil, fmt.Errorf("grant #%d: empty namespace pattern", i+1)

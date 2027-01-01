@@ -89,13 +89,12 @@ func clientWithLogin(t *testing.T, f *fakeServer, login string) *Client {
 // A login that is not percent-encoded makes its user name the proxy's host, and
 // the start of its password the port.
 func TestUnreachableProxyIsNotNamed(t *testing.T) {
-	// refused is an address that nothing listens on.
-	l := listen(t)
-	refused := l.Addr().String()
-	_ = l.Close()
+	// nobodyListens refuses connections. Its port is reserved and never handed
+	// out for port 0, so no other listener gets it by chance.
+	const nobodyListens = "127.0.0.1:1023"
 
 	// resetting takes a connection, reads from it and resets it.
-	l = listen(t)
+	l := listen(t)
 	resetting := l.Addr().String()
 	go func() {
 		for {
@@ -146,9 +145,9 @@ func TestUnreachableProxyIsNotNamed(t *testing.T) {
 		{name: "invalid port", proxy: "http://InvUser:987654/InvPass@proxy.example.com", want: "invalid port", hidden: []string{"987654"}},
 		{name: "invalid port, SOCKS", proxy: "socks5://InvUser:987654/InvPass@proxy.example.com", want: "invalid port", hidden: []string{"987654"}},
 		{
-			name: "refused", proxy: "http://" + refused + "/InvPass@proxy.example.com", want: "connection refused",
+			name: "refused", proxy: "http://" + nobodyListens + "/InvPass@proxy.example.com", want: "connection refused",
 			is:     func(err error) bool { return errors.Is(err, syscall.ECONNREFUSED) },
-			hidden: hostPort(refused),
+			hidden: hostPort(nobodyListens),
 		},
 		{
 			name: "reset", proxy: "http://" + resetting + "/InvPass@proxy.example.com", want: "connection reset",

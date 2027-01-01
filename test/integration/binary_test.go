@@ -8,13 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -23,14 +23,34 @@ import (
 	"github.com/kevinklaes/eso-vaultwarden-provider/internal/vwtest"
 )
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+// lockedBuffer can be read while a program still writes to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// startedAddrs returns the addresses in the "started" line of a log, once the
+// line is complete.
+func startedAddrs(log string) (api, ops string, ok bool) {
+	for line := range strings.Lines(log) {
+		var entry struct{ Msg, API, Ops string }
+		if strings.HasSuffix(line, "\n") && json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "started" {
+			return entry.API, entry.Ops, true
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
+	return "", "", false
 }
 
 // TestBinary builds the real program, runs it against Vaultwarden the way the
@@ -87,10 +107,10 @@ func TestBinary(t *testing.T) {
 	}
 
 	// Without --allow-http a plain-http Vaultwarden must be refused.
-	apiAddr, opsAddr := freeAddr(t), freeAddr(t)
 	args := []string{
 		"--vaultwarden-url", base, "--credentials-dir", creds, "--policy-file", policyFile,
-		"--listen-address", apiAddr, "--ops-listen-address", opsAddr, "--log-level", "debug",
+		"--listen-address", "127.0.0.1:0", "--ops-listen-address", "127.0.0.1:0", "--log-level", "debug",
+		"--policy-reload-interval", "50ms",
 	}
 	if strings.HasPrefix(base, "http://") {
 		out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
@@ -100,18 +120,21 @@ func TestBinary(t *testing.T) {
 		args = append(args, "--allow-http")
 	}
 
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stderr = &logs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	stopped := false
+	var waitErr error
+	done := make(chan struct{}) // closed when the provider has ended
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
 	defer func() {
-		if !stopped {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
+		_ = cmd.Process.Kill()
+		<-done
 		if t.Failed() {
 			t.Logf("provider logs:\n%s", logs.String())
 		}
@@ -130,15 +153,30 @@ func TestBinary(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(body)
 	}
-	for {
-		if code, _ := httpGet("http://"+opsAddr+"/readyz", ""); code == 200 {
-			break
+	// waitFor fails the test when the provider ends or the time is over; the
+	// deferred function above then shows the provider's output.
+	waitFor := func(what string, limit time.Duration, ready func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(limit); !ready(); time.Sleep(20 * time.Millisecond) {
+			select {
+			case <-done:
+				t.Fatalf("provider ended before it was %s: %v", what, waitErr)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("provider was not %s within %s", what, limit)
+			}
 		}
-		if ctx.Err() != nil || cmd.ProcessState != nil {
-			t.Fatalf("provider did not become ready")
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
+	var apiAddr, opsAddr string
+	waitFor("started", 20*time.Second, func() (ok bool) {
+		apiAddr, opsAddr, ok = startedAddrs(logs.String())
+		return ok
+	})
+	waitFor("ready", 2*time.Minute, func() bool {
+		code, _ := httpGet("http://"+opsAddr+"/readyz", "")
+		return code == 200
+	})
 
 	// What External Secrets sends for remoteRef {key, property} in a namespace.
 	webhook := func(key, property, namespace string) (int, string) {
@@ -180,13 +218,42 @@ func TestBinary(t *testing.T) {
 		t.Errorf("metrics: %d %s", code, body)
 	}
 
+	// The only namespace of the grant is commented out while the provider runs.
+	// The file is refused and the old policy stays: no other namespace gets in.
+	emptied := strings.Replace(policyDoc, `namespaces: ["payments"]`, "namespaces:\n          - # payments", 1)
+	if emptied == policyDoc {
+		t.Fatal("the policy has no namespace to empty")
+	}
+	if err := os.WriteFile(policyFile+".tmp", []byte(emptied), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(policyFile+".tmp", policyFile); err != nil {
+		t.Fatal(err)
+	}
+	const reloadErrors = "\neso_vaultwarden_provider_policy_reload_errors_total "
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		_, body := httpGet("http://"+opsAddr+"/metrics", "")
+		if strings.Contains(body, reloadErrors) && !strings.Contains(body, reloadErrors+"0\n") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the refused policy is not counted:\n%s", body)
+		}
+	}
+	if code, body := webhook("db", "password", "another-namespace"); code != 404 {
+		t.Errorf("other namespace after the only one was emptied: %d %s, want 404", code, body)
+	}
+	if code, body := webhook("db", "password", "payments"); code != 200 || value(body) != "s3cr3t/üñí" {
+		t.Errorf("granted namespace after a refused policy: %d %s", code, body)
+	}
+
 	// Graceful shutdown on SIGTERM, as Kubernetes sends it.
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	stopped = true
-	if err := cmd.Wait(); err != nil {
-		t.Errorf("exit after SIGTERM: %v", err)
+	<-done // ctx ends a provider that ignores the signal
+	if waitErr != nil {
+		t.Errorf("exit after SIGTERM: %v", waitErr)
 	}
 
 	out := logs.String()
@@ -221,7 +288,7 @@ func TestBinaryFailsFastOnWrongMasterPassword(t *testing.T) {
 	}
 	cmd := exec.CommandContext(ctx, "go", "run", "../../cmd/eso-vaultwarden-provider",
 		"--vaultwarden-url", base, "--allow-http", "--credentials-dir", dir, "--policy-file", filepath.Join(dir, "policy.yaml"),
-		"--listen-address", freeAddr(t), "--ops-listen-address", freeAddr(t))
+		"--listen-address", "127.0.0.1:0", "--ops-listen-address", "127.0.0.1:0")
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "wrong master password") {
 		t.Errorf("err=%v\n%s", err, out)
